@@ -25,6 +25,7 @@
   #msg { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; font-size:22px; pointer-events:none; text-align:center; padding:20px; }
   #dropHint { position:absolute; inset:0; display:none; align-items:center; justify-content:center; font-size:24px; background:rgba(79,195,247,0.15); border:3px dashed var(--rh); pointer-events:none; }
   .hidden { display:none !important; }
+  #micBtn.on { background:#1f5a2e; border-color:var(--ok); }
   #recBtn.on { background:#7a1f2b; border-color:var(--bad); }
 </style>
 </head>
@@ -34,6 +35,11 @@
     <h1>Keyfall</h1>
     <button id="connect">Connect MIDI</button>
     <span id="midiStatus" class="stat">No MIDI device</span>
+    <button id="micBtn">Use mic</button>
+    <label class="stat hidden" id="micSensWrap">Mic
+      <select id="micSens"><option value="high">Quiet room</option><option value="med" selected>Normal</option><option value="low">Noisy room</option></select>
+    </label>
+    <span id="micStatus" class="stat"></span>
   </div>
   <div class="row">
     <label class="stat">Song <select id="songSel"></select></label>
@@ -281,6 +287,60 @@ function buildGroups(notes) {
   }
   return groups;
 }
+// ---------- Hearing notes through the microphone ----------
+// detectPitch: YIN method on a short stretch of sound. Returns { freq, clarity } or null.
+function detectPitch(buf, sr, minF = 55, maxF = 2200) {
+  const n = buf.length;
+  const tauMin = Math.max(2, Math.floor(sr / maxF)), tauMax = Math.min(Math.floor(sr / minF), Math.floor(n / 2));
+  const W = n - tauMax, d = new Float32Array(tauMax + 1);
+  for (let tau = 1; tau <= tauMax; tau++) {
+    let sum = 0;
+    for (let i = 0; i < W; i++) { const x = buf[i] - buf[i + tau]; sum += x * x; }
+    d[tau] = sum;
+  }
+  d[0] = 1; let run = 0;
+  for (let tau = 1; tau <= tauMax; tau++) { run += d[tau]; d[tau] = run ? d[tau] * tau / run : 1; }
+  let tau = -1;
+  for (let t = tauMin; t <= tauMax; t++) {
+    if (d[t] < 0.15) { while (t + 1 <= tauMax && d[t + 1] < d[t]) t++; tau = t; break; }
+  }
+  if (tau < 0) { // no clear dip: take the deepest one if it is fairly clear
+    let best = tauMin; for (let t = tauMin; t <= tauMax; t++) if (d[t] < d[best]) best = t;
+    if (d[best] > 0.3) return null; tau = best;
+  }
+  const a = d[tau - 1], b = d[tau], c = tau < tauMax ? d[tau + 1] : b, den = a - 2 * b + c;
+  const better = den ? tau + 0.5 * (a - c) / den : tau;
+  return { freq: sr / better, clarity: 1 - b };
+}
+const freqToMidi = f => Math.round(69 + 12 * Math.log2(f / 440));
+// Turns a stream of "how loud, which note" readings into note presses.
+// A new press comes when the note changes, or when the sound jumps up again (the same key struck twice).
+// Octave slips (E4 heard as E5 while it rings) don't count as a new press.
+class MicTracker {
+  constructor() { this.env = 0; this.prev = null; this.stable = 0; this.current = null; this.armed = true; this.cool = 0; }
+  step(rms, midi, gate) {
+    const ev = [];
+    if (this.cool > 0) this.cool--; // the sound keeps rising for a few readings after a strike: don't count it twice
+    else if (rms > gate && rms > this.env * 1.3) { this.armed = true; this.stable = 0; this.prev = null; } // a fresh strike: read its note anew
+    this.env = Math.max(rms, this.env * 0.8);
+    if (rms < gate || midi === null) {
+      this.stable = 0; this.prev = null;
+      if (rms < gate * 0.7 && this.current !== null) { ev.push({ type: 'off', midi: this.current }); this.current = null; this.armed = true; }
+      return ev;
+    }
+    if (midi === this.prev) this.stable++; else { this.prev = midi; this.stable = 1; }
+    const sameName = this.current !== null && midi % 12 === this.current % 12;
+    if (this.stable >= 2 && ((!sameName && midi !== this.current) || this.armed)) {
+      if (this.current !== null) ev.push({ type: 'off', midi: this.current });
+      ev.push({ type: 'on', midi }); this.current = midi; this.armed = false; this.cool = 3;
+    }
+    return ev;
+  }
+}
+const MIC_GATES = { high: 0.004, med: 0.01, low: 0.025 };
+// Shrinks a stretch of sound to half its sample rate (keeps the work small on phones)
+function halfRate(buf) { const out = new Float32Array(buf.length >> 1); for (let i = 0; i < out.length; i++) out[i] = (buf[2 * i] + buf[2 * i + 1]) * 0.5; return out; }
+
 // ---------- Write a MIDI file from recorded notes ----------
 // events: [{t (ms from the first note), type:'on'|'off', ch, midi, vel}]. One track per channel, 120 bpm.
 function writeMidi(events, title) {
@@ -477,16 +537,19 @@ try { const k = localStorage.getItem('keyfall.keys'); if (k) keysSel.value = k; 
 keysSel.onchange = () => { try { localStorage.setItem('keyfall.keys', keysSel.value); } catch (e) {} rebuild(); };
 
 // ---------- Input ----------
-function noteOn(midi) {
+function noteOn(midi, fromMic) {
   held.add(midi);
   if (!playing) return;
   const group = groups[groupIdx];
   if (!group) return;
-  const target = group.find(n => n.midi === midi && !n.done);
+  // The mic can hear a note an octave off, so it only needs the right note name.
+  let target = group.find(n => n.midi === midi && !n.done);
+  if (!target && fromMic) target = group.find(n => n.midi % 12 === midi % 12 && !n.done);
   const atLine = songTime >= group[0].start - 0.25; // allow pressing a hair early
   if (target && atLine) {
     target.done = true; hits++;
-    flashes.set(midi, { color: getCss('--ok'), until: performance.now() + 250 });
+    if (fromMic) for (const n of group) n.done = true; // the mic hears one note, so one note clears a chord
+    flashes.set(target.midi, { color: getCss('--ok'), until: performance.now() + 250 });
     if (group.every(n => n.done)) groupIdx++;
   } else {
     wrong++;
@@ -520,6 +583,54 @@ $('connect').onclick = async () => {
     access.onstatechange = hook; hook();
   } catch (err) { status.textContent = 'MIDI access was refused.'; }
 };
+
+// ---------- Mic mode ----------
+let mic = null; // { ctx, stream, an, timer, tracker }
+const micBtn = $('micBtn'), micStatus = $('micStatus'), micSens = $('micSens');
+try { const v = localStorage.getItem('keyfall.micSens'); if (v && MIC_GATES[v]) micSens.value = v; } catch (e) {}
+micSens.onchange = () => { try { localStorage.setItem('keyfall.micSens', micSens.value); } catch (e) {} };
+async function startMic() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { micStatus.textContent = 'This browser cannot use the mic here. Open Keyfall from its web link in Chrome.'; return; }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  } catch (err) { micStatus.textContent = 'Mic access was refused. Allow the microphone for this page in Chrome, then try again.'; return; }
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  await ctx.resume();
+  const src = ctx.createMediaStreamSource(stream), an = ctx.createAnalyser();
+  an.fftSize = 4096; src.connect(an);
+  const buf = new Float32Array(an.fftSize), tracker = new MicTracker();
+  let heard = '';
+  const timer = setInterval(() => {
+    an.getFloatTimeDomainData(buf);
+    let sum = 0; for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+    const rms = Math.sqrt(sum / buf.length), gate = MIC_GATES[micSens.value] || MIC_GATES.med;
+    let midi = null;
+    if (rms >= gate) {
+      const small = ctx.sampleRate > 30000 ? halfRate(buf) : buf, rate = ctx.sampleRate > 30000 ? ctx.sampleRate / 2 : ctx.sampleRate;
+      const p = detectPitch(small, rate);
+      if (p && p.clarity > 0.8) { const m = freqToMidi(p.freq); if (m >= 21 && m <= 108) midi = m; }
+    }
+    for (const e of tracker.step(rms, midi, gate)) {
+      if (e.type === 'on') { recEvent('on', 0, e.midi, 90); noteOn(e.midi, true); }
+      else { recEvent('off', 0, e.midi, 0); noteOff(e.midi); }
+    }
+    const now = tracker.current !== null ? 'hearing ' + noteName(tracker.current) : (rms >= gate ? 'listening...' : 'listening (quiet)');
+    if (now !== heard) { heard = now; micStatus.textContent = 'Mic on, ' + now; }
+  }, 40);
+  mic = { ctx, stream, timer, tracker };
+  micBtn.textContent = 'Stop mic'; micBtn.classList.add('on');
+  $('micSensWrap').classList.remove('hidden');
+  micStatus.textContent = 'Mic on. Play one note at a time; it only needs the right note name.';
+}
+function stopMic() {
+  if (!mic) return;
+  clearInterval(mic.timer); mic.stream.getTracks().forEach(t => t.stop()); mic.ctx.close();
+  if (mic.tracker.current !== null) noteOff(mic.tracker.current);
+  mic = null; micBtn.textContent = 'Use mic'; micBtn.classList.remove('on');
+  $('micSensWrap').classList.add('hidden'); micStatus.textContent = '';
+}
+micBtn.onclick = () => mic ? stopMic() : startMic();
 
 // Computer keys for testing: A S D F G H J K = C4..C5 white keys
 const keyMap = { a:60, s:62, d:64, f:65, g:67, h:69, j:71, k:72, w:61, e:63, t:66, y:68, u:70 };
