@@ -2,17 +2,27 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Keyfall</title>
+<meta name="description" content="Falling-notes piano practice that waits for the right key.">
+<meta name="theme-color" content="#0f1220">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" href="icons/favicon.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Keyfall">
 <style>
   :root { --bg:#0f1220; --panel:#181c30; --text:#e8eaf6; --muted:#9aa0c0; --rh:#4fc3f7; --lh:#ffb74d; --ok:#66bb6a; --bad:#ef5350; }
   * { box-sizing: border-box; }
-  html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font-family: system-ui, sans-serif; }
-  body { display:flex; flex-direction:column; }
-  header { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:8px 10px; background:var(--panel); }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font-family: system-ui, sans-serif; overscroll-behavior:none; }
+  body { display:flex; flex-direction:column; height:100vh; height:100dvh; overflow:hidden; }
+  header { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:8px 10px; padding-top:max(8px, env(safe-area-inset-top)); padding-left:max(10px, env(safe-area-inset-left)); padding-right:max(10px, env(safe-area-inset-right)); background:var(--panel); max-height:70vh; overflow-y:auto; }
+  header.compact .setup { display:none; }
   header h1 { font-size:16px; margin:0 8px 0 0; }
   .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; width:100%; }
-  button, select { background:#262b48; color:var(--text); border:1px solid #3a4070; border-radius:8px; padding:8px 12px; font-size:15px; min-height:40px; }
+  button, select { background:#262b48; color:var(--text); border:1px solid #3a4070; border-radius:8px; padding:8px 12px; font-size:15px; min-height:40px; touch-action:manipulation; }
+  input[type=checkbox] { width:20px; height:20px; vertical-align:middle; }
   select { max-width: 260px; }
   button:active { transform: translateY(1px); }
   .stat { font-size:13px; color:var(--muted); }
@@ -27,12 +37,24 @@
   .hidden { display:none !important; }
   #micBtn.on { background:#1f5a2e; border-color:var(--ok); }
   #recBtn.on { background:#7a1f2b; border-color:var(--bad); }
+  #installBtn { background:#1d4d6b; border-color:var(--rh); }
+  #rotateHint { display:none; position:absolute; top:8px; left:50%; transform:translateX(-50%); background:rgba(24,28,48,0.9); padding:6px 12px; border-radius:8px; font-size:13px; color:var(--muted); pointer-events:none; white-space:nowrap; }
+  @media (orientation: portrait) and (max-width: 600px) { #rotateHint.wide { display:block; } }
+  @media (max-width: 700px) {
+    header { gap:6px; padding:6px 8px; }
+    .row { gap:6px; }
+    button, select { padding:6px 9px; font-size:14px; min-height:38px; }
+    select { max-width: 190px; }
+    header h1 { font-size:15px; }
+    #msg { font-size:18px; }
+  }
 </style>
 </head>
 <body>
-<header>
-  <div class="row">
+<header id="hdr">
+  <div class="row setup">
     <h1>Keyfall</h1>
+    <button id="installBtn" class="hidden">Install app</button>
     <button id="connect">Connect MIDI</button>
     <span id="midiStatus" class="stat">No MIDI device</span>
     <button id="micBtn">Use mic</button>
@@ -41,7 +63,7 @@
     </label>
     <span id="micStatus" class="stat"></span>
   </div>
-  <div class="row">
+  <div class="row setup">
     <label class="stat">Song <select id="songSel"></select></label>
     <button id="loadBtn">Load MIDI file</button>
     <input type="file" id="fileIn" class="hidden">
@@ -65,6 +87,7 @@
     </label>
   </div>
   <div class="row">
+    <button id="setupBtn" title="Show or hide the song and device settings">Settings &#9662;</button>
     <button id="play">Start</button>
     <button id="restart">Restart</button>
     <label class="stat">Tempo
@@ -73,12 +96,13 @@
     <label class="stat"><input type="checkbox" id="waitMode" checked> Wait mode</label>
     <span class="stat">Right <b id="hits">0</b> &middot; Wrong <b id="wrong">0</b> &middot; Accuracy <b id="acc">-</b></span>
   </div>
-  <div class="row"><span id="songInfo"></span></div>
+  <div class="row setup"><span id="songInfo"></span></div>
 </header>
 <div id="stage">
   <canvas id="cv"></canvas>
   <div id="msg">Pick a song, press Start, then play the glowing key.<br><span class="stat">No keyboard? Use A S D F G H J K on a computer, or tap the keys.</span></div>
   <div id="dropHint">Drop a MIDI file here</div>
+  <div id="rotateHint">Turn your phone sideways for bigger keys</div>
 </div>
 
 <script>
@@ -444,7 +468,7 @@ function restart() {
   for (const n of play.notes) n.done = false;
   groupIdx = 0; hits = 0; wrong = 0;
   songTime = (play.notes.length ? play.notes[0].start : 0) - 3;
-  playing = false; $('play').textContent = 'Start';
+  playing = false; $('play').textContent = 'Start'; keepAwake(false);
   updateStats();
 }
 
@@ -641,7 +665,9 @@ addEventListener('keyup',   e => { const m = keyMap[e.key.toLowerCase()]; if (m)
 const msg = $('msg');
 $('play').onclick = (e) => {
   if (!play.notes.length) return;
-  playing = !playing; e.target.textContent = playing ? 'Pause' : 'Start';
+  playing = !playing; $('play').textContent = playing ? 'Pause' : 'Start';
+  keepAwake(playing);
+  if (playing && innerHeight < 560) setSetup(false); // short screens: give the notes room
   msg.style.display = 'none'; lastFrame = performance.now();
 };
 $('restart').onclick = () => { restart(); msg.style.display = 'none'; };
@@ -665,6 +691,7 @@ function layout() {
   keyH = Math.min(140, H * 0.28); lineY = H - keyH;
   const whites = []; for (let m = LOW; m <= HIGH; m++) if (!isBlack(m)) whites.push(m);
   const ww = W / whites.length; keyRects = new Map();
+  $('rotateHint').classList.toggle('wide', ww < 16);
   whites.forEach((m, i) => keyRects.set(m, { x: i*ww, w: ww, black: false }));
   for (let m = LOW; m <= HIGH; m++) if (isBlack(m)) {
     const left = keyRects.get(m-1);
@@ -672,6 +699,7 @@ function layout() {
   }
 }
 addEventListener('resize', layout);
+if (window.ResizeObserver) new ResizeObserver(() => layout()).observe($('stage'));
 
 // Tap on-screen keys (several fingers at once is fine)
 cv.addEventListener('pointerdown', e => {
@@ -693,7 +721,7 @@ function frame(now) {
     if (!waitOn) while (group && next > group[0].start + 0.3) { groupIdx++; group = groups[groupIdx]; } // play-along: move on
     songTime = next;
     if (!group && songTime >= songEnd) {
-      playing = false; $('play').textContent = 'Start';
+      playing = false; $('play').textContent = 'Start'; keepAwake(false);
       msg.innerHTML = 'Song done! Accuracy ' + $('acc').textContent + '<br><span class="stat">Press Restart to go again.</span>'; msg.style.display = 'flex';
     }
   }
@@ -739,6 +767,36 @@ function frame(now) {
   requestAnimationFrame(frame);
 }
 function roundRect(x, y, w, h, r) { if (h <= 0) return; r = Math.min(r, h/2, w/2); ctx.beginPath(); ctx.moveTo(x+r, y); ctx.arcTo(x+w, y, x+w, y+h, r); ctx.arcTo(x+w, y+h, x, y+h, r); ctx.arcTo(x, y+h, x, y, r); ctx.arcTo(x, y, x+w, y, r); ctx.closePath(); }
+
+// ---------- Settings show/hide ----------
+const hdr = $('hdr');
+function setSetup(show) { hdr.classList.toggle('compact', !show); $('setupBtn').innerHTML = show ? 'Settings &#9652;' : 'Settings &#9662;'; }
+$('setupBtn').onclick = () => setSetup(hdr.classList.contains('compact'));
+setSetup(true);
+
+// ---------- Keep the screen on while a song is playing ----------
+var wakeLock = null; // var: restart() may call keepAwake before this line runs
+async function keepAwake(on) {
+  try {
+    if (on && 'wakeLock' in navigator && !wakeLock) { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => { wakeLock = null; }); }
+    else if (!on && wakeLock) { await wakeLock.release(); wakeLock = null; }
+  } catch (e) { wakeLock = null; }
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && playing) keepAwake(true); });
+
+// ---------- Install as an app, and work offline ----------
+let installEvt = null;
+addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; $('installBtn').classList.remove('hidden'); });
+addEventListener('appinstalled', () => { installEvt = null; $('installBtn').classList.add('hidden'); });
+$('installBtn').onclick = async () => {
+  if (!installEvt) return;
+  installEvt.prompt();
+  try { await installEvt.userChoice; } catch (e) {}
+  installEvt = null; $('installBtn').classList.add('hidden');
+};
+if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
+  addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+}
 
 fillSongList('b:' + BUILT_IN[0].id);
 selectSong(songSel.value);
