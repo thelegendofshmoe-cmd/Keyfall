@@ -1,7 +1,7 @@
 // Keyfall offline helper.
 // Online: always fetches the newest app first (so updates show up), and keeps a copy.
 // Offline: opens the saved copy. Songs you load or record live in the browser's storage, not here, so they are never touched.
-const CACHE = 'keyfall-v1';
+const CACHE = 'keyfall-v2';
 const FILES = ['./', 'index.html', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png',
   'icons/icon-maskable-192.png', 'icons/icon-maskable-512.png', 'icons/apple-touch-icon.png', 'icons/favicon.png'];
 
